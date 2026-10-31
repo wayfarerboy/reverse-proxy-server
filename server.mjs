@@ -15,8 +15,24 @@ const proxy = httpProxy.createProxyServer({ ws: true });
 // wildcard origin is safe and covers dev/staging/production. Every other
 // proxied host is untouched.
 const CORS_HOSTS = new Set(['stream.bikeworcester.org.uk']);
+
+// `/webrtc/*` on the stream host is not media. Those paths reach the Bike Bus
+// Radio control server (via Caddy), which answers with its own exact-origin
+// allow-list (app issue #1087) and accepts a non-simple `PUT
+// /api/roster/entry`. That wildcard HLS policy must not be applied to it:
+// advertising `Access-Control-Allow-Methods: GET, HEAD, OPTIONS` failed every
+// listener's Earlier/Later write at the preflight, so a listener could never
+// bend the sender, and rewriting `Access-Control-Allow-Origin` to `*` threw
+// away the control server's `Vary: Origin`. Exempting the prefix lets its own
+// CORS headers through untouched, in both directions (preflight and response).
+const isControlPath = (req) => {
+  const route = (req.url || '').split('?')[0];
+  return route === '/webrtc' || route.startsWith('/webrtc/');
+};
+
 const corsHeadersFor = (req) => {
   if (!CORS_HOSTS.has(getHost(req))) return null;
+  if (isControlPath(req)) return null;
   return {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
@@ -77,11 +93,21 @@ const options = {
 };
 
 const CLI_HOST = 'cli.generamics.co.uk';
+const COLLIE_HOST = 'collie.generamics.co.uk';
+
+// HTTP basic auth gate for operator-only domains. Hosts not listed here are
+// served without a gate. collie falls back to the cli credentials until a
+// separate `collieAuth` object is added to the config.
+const AUTH_HOSTS = {
+  [CLI_HOST]: () => config.cliAuth,
+  [COLLIE_HOST]: () => config.collieAuth || config.cliAuth,
+};
 
 // HTTP basic auth gate for the cli.generamics.co.uk domain (terminal + panel).
 const authorized = (req) => {
-  if (getHost(req) !== CLI_HOST) return true; // only gate the cli domain
-  const { user, pass } = config.cliAuth || {};
+  const authCreds = AUTH_HOSTS[getHost(req)];
+  if (!authCreds) return true; // not a gated host
+  const { user, pass } = authCreds();
   if (!user) return true; // no credential configured -> allow
   const auth = req.headers['authorization'] || '';
   const [scheme, b64] = auth.split(' ');
@@ -135,7 +161,7 @@ const server = https.createServer(options, (req, res) => {
     res.end();
     return;
   }
-  const [port, mapFrom, otherHost = 'localhost'] = getPort(req);
+  const [port, mapFrom, otherHost = '127.0.0.1'] = getPort(req);
   if (typeof port === 'number') {
     console.log('https', getHost(req), getRoute(req));
     proxy.web(req, res, { target: { host: otherHost, port } });
@@ -151,7 +177,7 @@ server.on('upgrade', (req, res) => {
     res.destroy();
     return;
   }
-  const [port, mapFrom, otherHost = 'localhost'] = getPort(req);
+  const [port, mapFrom, otherHost = '127.0.0.1'] = getPort(req);
   if (typeof port === 'number') {
     console.log('wss', getHost(req), getRoute(req));
     proxy.ws(req, res, { target: { host: otherHost, port } });
