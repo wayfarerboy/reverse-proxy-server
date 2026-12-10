@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.pm2.alpagan</string>
+  <key>UserName</key>
+  <string>alpagan</string>
+  <key>GroupName</key>
+  <string>staff</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>/Users/alpagan/reverse-proxy-server/scripts/pm2-boot.sh</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>AbandonProcessGroup</key>
+  <true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/alpagan</string>
+    <key>PM2_HOME</key>
+    <string>/Users/alpagan/.pm2</string>
+    <key>PATH</key>
+    <string>/Users/alpagan/.nvm/versions/node/v22.17.1/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Users/alpagan/.pm2/logs/pm2-boot.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/alpagan/.pm2/logs/pm2-boot.err.log</string>
+</dict>
+</plist>
