@@ -6,7 +6,10 @@ import { createSecureContext } from 'tls';
 
 import config from './config.mjs';
 
-const proxy = httpProxy.createProxyServer({ ws: true });
+// xfwd: send X-Forwarded-For/-Proto/-Host so backends behind this proxy can see
+// the real client IP and the https origin (Nextcloud's .well-known redirects and
+// secure cookies depend on it).
+const proxy = httpProxy.createProxyServer({ ws: true, xfwd: true });
 
 // Cross-origin access for public HLS origins. Listeners' browsers on the
 // radio.* domains fetch the playlist and segments cross-origin, and hls.js
@@ -75,7 +78,7 @@ const getCertKey = (domain) => ({
 
 const callbacks = {};
 Object.keys(config.domains)
-  .filter((val) => typeof config.domains[val] === 'number' && !val.includes('/'))
+  .filter((val) => isMapped(config.domains[val]) && !val.includes('/'))
   .forEach((domain) => {
     console.log(
       chalk.cyan(domain),
@@ -93,14 +96,11 @@ const options = {
 };
 
 const CLI_HOST = 'cli.generamics.co.uk';
-const COLLIE_HOST = 'collie.generamics.co.uk';
 
 // HTTP basic auth gate for operator-only domains. Hosts not listed here are
-// served without a gate. collie falls back to the cli credentials until a
-// separate `collieAuth` object is added to the config.
+// served without a gate.
 const AUTH_HOSTS = {
   [CLI_HOST]: () => config.cliAuth,
-  [COLLIE_HOST]: () => config.collieAuth || config.cliAuth,
 };
 
 // HTTP basic auth gate for the cli.generamics.co.uk domain (terminal + panel).
@@ -123,6 +123,10 @@ const authorized = (req) => {
   return decoded.slice(0, i) === user && decoded.slice(i + 1) === pass;
 };
 
+// A mapping is a bare port (local upstream) or { host, port } (remote).
+// Declared with `function` so it hoists above the startup log below.
+function isMapped(v) { return typeof v === 'number' || (v && typeof v.port === 'number'); }
+
 const getHost = (req) => req.headers.host.split(':')[0];
 const getRoute = (req) => req.url.split('?')[0];
 const getHostname = (req) => {
@@ -134,7 +138,7 @@ const getHostname = (req) => {
   // it (so a '/term' key also covers '/term', '/term/', '/term/ws', '/term/token').
   let best = null;
   for (const key of Object.keys(config.domains)) {
-    if (typeof config.domains[key] !== 'number') continue;
+    if (!isMapped(config.domains[key])) continue;
     if (mapFrom === key || mapFrom.startsWith(key + '/')) {
       if (!best || key.length > best.length) best = key;
     }
@@ -144,8 +148,9 @@ const getHostname = (req) => {
 
 const getPort = (req) => {
   const hostName = getHostname(req);
-  const port = config.domains[hostName];
-  return [port, hostName];
+  const mapped = config.domains[hostName];
+  if (mapped && typeof mapped === 'object') return [mapped.port, hostName, mapped.host];
+  return [mapped, hostName];
 };
 
 const server = https.createServer(options, (req, res) => {
