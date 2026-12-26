@@ -173,7 +173,7 @@ const manifestOverrides = config.manifests || {};
 // browser must be asked for a URL other than the one it cached under Pi Roam's
 // version. Bump this whenever a host's manifest override changes (`name`,
 // `short_name`, `workspace`).
-const MANIFEST_LINK_VERSION = '4';
+const MANIFEST_LINK_VERSION = '5';
 const MANIFEST_LINK = /\/manifest\.webmanifest\?v=\d+/g;
 const rewriteManifestLink = (html) =>
   html.replace(
@@ -183,14 +183,81 @@ const rewriteManifestLink = (html) =>
 
 // Per-host install icon: a manifest entry may name a Pi Roam `workspace`, whose
 // branding logo the Pi Roam branding plugin serves at
-// `/x/colab.branding/logo/<workspace>`. When that route answers 200, its page
-// icon is prepended to `icons` (Pi Roam's own 192/512 icons stay as fallback).
-// The route is probed with a HEAD and the answer is cached for a minute, so a
-// manifest fetch does not cost a Pi Roam request every time and a logo set
-// later shows within a minute. Any probe failure just leaves the icons alone.
+// `/x/colab.branding/logo/<workspace>`. When that route answers 200, the logo
+// is read and declared in `icons` at its real pixel size, and a square logo
+// replaces Pi Roam's own icons: Chrome installs the best size match, so Pi
+// Roam's 512 would beat a 256px logo in the any-purpose set, and its maskable
+// 512 wins the maskable branch macOS prefers for the installed app icon. A
+// raster icon declared `sizes: "any"` is not usable as the install icon
+// (Chromium parses it as 0x0 and the install job stores a 0px icon). A
+// non-square logo cannot be a trusted icon (the ratio limit is 1), so it is
+// only added alongside Pi Roam's icons. The route is probed and the answer
+// cached for a minute, so a manifest fetch does not cost a Pi Roam request
+// every time and a logo set later shows within a minute. Any probe failure
+// just leaves the icons alone.
 const LOGO_PATH = '/x/colab.branding/logo';
 const LOGO_PROBE_TTL_MS = 60_000;
+const LOGO_MAX_BYTES = 512 * 1024;
 const logoProbes = new Map();
+
+// A logo image's pixel size, read from its bytes: PNG IHDR, JPEG SOF, or WebP
+// VP8 / VP8L / VP8X header. Returns null when the image cannot be sized.
+const imageSize = (buf, type) => {
+  if (type === 'image/png') {
+    if (buf.length < 24 || buf.readUInt32BE(0) !== 0x89504e47) return null;
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  if (type === 'image/jpeg') {
+    let at = 2;
+    while (at + 9 < buf.length) {
+      if (buf[at] !== 0xff) return null;
+      const marker = buf[at + 1];
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      )
+        return {
+          height: buf.readUInt16BE(at + 5),
+          width: buf.readUInt16BE(at + 7),
+        };
+      if (
+        marker === 0xd8 ||
+        marker === 0x01 ||
+        (marker >= 0xd0 && marker <= 0xd7)
+      ) {
+        at += 2;
+        continue;
+      }
+      at += 2 + buf.readUInt16BE(at + 2);
+    }
+    return null;
+  }
+  if (type === 'image/webp') {
+    if (buf.length < 30 || buf.toString('ascii', 0, 4) !== 'RIFF') return null;
+    const chunk = buf.toString('ascii', 12, 16);
+    if (chunk === 'VP8X')
+      return {
+        width: 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16)),
+        height: 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16)),
+      };
+    if (chunk === 'VP8 ')
+      return {
+        width: buf.readUInt16LE(26) & 0x3fff,
+        height: buf.readUInt16LE(28) & 0x3fff,
+      };
+    if (chunk === 'VP8L') {
+      const bits = buf.readUInt32LE(21);
+      return {
+        width: 1 + (bits & 0x3fff),
+        height: 1 + ((bits >> 14) & 0x3fff),
+      };
+    }
+    return null;
+  }
+  return null;
+};
 
 const probeLogo = (otherHost, port, workspace) => {
   const key = `${otherHost}:${port}/${workspace}`;
@@ -205,26 +272,52 @@ const probeLogo = (otherHost, port, workspace) => {
       logoProbes.set(key, { icon, expiresAt: Date.now() + LOGO_PROBE_TTL_MS });
       resolve(icon);
     };
+    const src = `${LOGO_PATH}/${workspace}`;
     const probe = http.request(
       {
         host: otherHost,
         port,
-        path: `${LOGO_PATH}/${workspace}`,
-        method: 'HEAD',
+        path: src,
+        method: 'GET',
       },
       (up) => {
-        up.resume();
-        const type = up.headers['content-type'];
-        if (up.statusCode === 200 && type) {
-          remember({
-            src: `${LOGO_PATH}/${workspace}`,
-            sizes: 'any',
-            purpose: 'any',
-            type,
-          });
-        } else {
+        const type = String(up.headers['content-type'] || '')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+        if (up.statusCode !== 200 || !type) {
+          up.resume();
           remember(null);
+          return;
         }
+        const chunks = [];
+        let size = 0;
+        up.on('data', (chunk) => {
+          size += chunk.length;
+          if (size > LOGO_MAX_BYTES) {
+            up.destroy();
+            remember(null);
+            return;
+          }
+          chunks.push(chunk);
+        });
+        up.on('end', () => {
+          if (type === 'image/svg+xml') {
+            remember({ src, sizes: 'any', type, square: false });
+            return;
+          }
+          const dims = imageSize(Buffer.concat(chunks), type);
+          if (!dims || !dims.width || !dims.height) {
+            remember(null);
+            return;
+          }
+          remember({
+            src,
+            sizes: `${dims.width}x${dims.height}`,
+            type,
+            square: dims.width === dims.height,
+          });
+        });
       },
     );
     probe.setTimeout(2000, () => {
@@ -241,11 +334,21 @@ const overrideManifest = async (manifest, override, otherHost, port) => {
   if (override.name) out.name = override.name;
   if (override.short_name) out.short_name = override.short_name;
   if (override.workspace) {
-    const icon = await probeLogo(otherHost, port, override.workspace);
-    if (icon) {
+    const logo = await probeLogo(otherHost, port, override.workspace);
+    if (logo) {
+      const logoIcon = {
+        src: logo.src,
+        sizes: logo.sizes,
+        purpose: 'any',
+        type: logo.type,
+      };
       const icons = Array.isArray(out.icons) ? out.icons : [];
-      if (!icons.some((existing) => existing && existing.src === icon.src)) {
-        out.icons = [icon, ...icons];
+      if (logo.square) {
+        out.icons = [logoIcon];
+      } else if (
+        !icons.some((existing) => existing && existing.src === logo.src)
+      ) {
+        out.icons = [logoIcon, ...icons];
       }
     }
   }

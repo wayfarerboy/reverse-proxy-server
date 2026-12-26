@@ -31,18 +31,31 @@ manifests: {
 },
 ```
 
-The optional `workspace` is a Pi Roam workspace id. When set, the proxy probes
+The optional `workspace` is a Pi Roam workspace id. When set, the proxy reads
 `/x/colab.branding/logo/<workspace>` on the upstream Pi Roam server, and when
-that answers 200 its image type is declared as the first manifest icon
-(`sizes: "any"`, `purpose: "any"`), keeping Pi Roam's own icons as fallback.
-The probe is cached for a minute; a 404 or unreachable upstream leaves the
-icons untouched. Only `GET`/`HEAD /manifest.webmanifest` on a listed host is
+that answers 200 it declares the logo in `icons` at its real pixel size (read
+from the PNG/JPEG/WebP bytes) as a `purpose: "any"` entry. A raster icon declared `sizes: "any"` cannot be the install icon: Chrome
+parses it as 0x0 and stores a 0px icon. A square logo replaces Pi Roam's own
+icons, because Chrome installs the best size match and Pi Roam's 512 would beat
+a 256px logo in the any-purpose set (and its maskable 512 wins the maskable
+branch macOS prefers). A non-square logo is only added alongside Pi Roam's
+icons, since a trusted icon must be square. The probe is cached for a minute; a
+404 or unreachable upstream leaves the icons untouched. Only
+`GET`/`HEAD /manifest.webmanifest` on a listed host is
 rewritten, and the page HTML of a listed host has its
 `/manifest.webmanifest?v=N` link rewritten to the proxy's own
-`MANIFEST_LINK_VERSION` (in `server.mjs`, `4` today) so browsers fetch the
+`MANIFEST_LINK_VERSION` (in `server.mjs`, `5` today) so browsers fetch the
 override instead of the manifest they cached under Pi Roam's version; other
 paths and hosts proxy as usual. Bump `MANIFEST_LINK_VERSION` whenever a host's
 manifest override changes. Restart the server to pick up the change.
+
+`scripts/check-install-icon.mjs [host]` is the red-capable check that the
+installed app icon is the logo: it mirrors the live manifest's icon
+declarations on a localhost fixture with solid-colour images and installs it
+with Chrome's `PWA.install`, then reads the icon Chrome stored under the
+throwaway profile's `Trusted Icons` (the icon the installed app shows). Exit 0
+means the logo won, 1 means it did not. Requires the proxy running, Google
+Chrome and ImageMagick.
 
 ## Running the server
 
