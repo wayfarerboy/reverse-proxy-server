@@ -101,7 +101,10 @@ for (const icon of icons) {
   const dims = imageDims(liveBytes);
   if (!dims) continue; // SVG or unparseable: skip, it has no size to mirror
   let colour;
-  if (icon.src.includes('/x/colab.branding/logo/')) {
+  if (
+    icon.src.includes('/x/colab.branding/logo/') ||
+    icon.src.includes('/__pwa-icon/')
+  ) {
     colour = 'red';
     logoDims = logoDims || dims;
   } else if (dims.w === 192) colour = 'green';

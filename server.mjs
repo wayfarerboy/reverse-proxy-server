@@ -1,4 +1,5 @@
 import chalk from 'chalk';
+import { spawn } from 'child_process';
 import { readFileSync } from 'fs';
 import http from 'http';
 import https from 'https';
@@ -172,8 +173,8 @@ const manifestOverrides = config.manifests || {};
 // host with a `manifests` entry gets a manifest the proxy rewrote, so the
 // browser must be asked for a URL other than the one it cached under Pi Roam's
 // version. Bump this whenever a host's manifest override changes (`name`,
-// `short_name`, `workspace`).
-const MANIFEST_LINK_VERSION = '5';
+// `short_name`, `workspace`, `icons`).
+const MANIFEST_LINK_VERSION = '6';
 const MANIFEST_LINK = /\/manifest\.webmanifest\?v=\d+/g;
 const rewriteManifestLink = (html) =>
   html.replace(
@@ -195,10 +196,31 @@ const rewriteManifestLink = (html) =>
 // cached for a minute, so a manifest fetch does not cost a Pi Roam request
 // every time and a logo set later shows within a minute. Any probe failure
 // just leaves the icons alone.
+//
+// A square raster logo is declared as two proxy-generated icons instead:
+//   purpose "maskable" - the artwork scaled to the central 80% safe zone with
+//     the logo's edge colours replicated outward, fully opaque (Android fills
+//     the launcher mask edge-to-edge only for a maskable icon; an `any`-only
+//     icon gets shrunk onto a white circular badge).
+//   purpose "any"      - the same shrunk + extended art cut to a circle with
+//     anti-aliased transparent corners.
+// Both are served from `/__pwa-icon/<workspace>/<circle|maskable>.png`, built
+// with ImageMagick and cached for the same minute as the probe. If the build
+// fails, the single `any` logo entry is declared as before.
 const LOGO_PATH = '/x/colab.branding/logo';
+const PWA_ICON_PATH = '/__pwa-icon';
+const PWA_ICON_ROUTE = /^\/__pwa-icon\/([^/]+)\/(circle|maskable)\.png$/;
 const LOGO_PROBE_TTL_MS = 60_000;
 const LOGO_MAX_BYTES = 512 * 1024;
+const MAGICK_TIMEOUT_MS = 5000;
+const MAGICK_INPUT = {
+  'image/png': 'png:-',
+  'image/jpeg': 'jpeg:-',
+  'image/webp': 'webp:-',
+};
 const logoProbes = new Map();
+const pwaIcons = new Map();
+const pwaIconJobs = new Map();
 
 // A logo image's pixel size, read from its bytes: PNG IHDR, JPEG SOF, or WebP
 // VP8 / VP8L / VP8X header. Returns null when the image cannot be sized.
@@ -263,14 +285,14 @@ const probeLogo = (otherHost, port, workspace) => {
   const key = `${otherHost}:${port}/${workspace}`;
   const cached = logoProbes.get(key);
   if (cached && cached.expiresAt > Date.now())
-    return Promise.resolve(cached.icon);
+    return Promise.resolve(cached.logo);
   return new Promise((resolve) => {
     let settled = false;
-    const remember = (icon) => {
+    const remember = (logo) => {
       if (settled) return;
       settled = true;
-      logoProbes.set(key, { icon, expiresAt: Date.now() + LOGO_PROBE_TTL_MS });
-      resolve(icon);
+      logoProbes.set(key, { logo, expiresAt: Date.now() + LOGO_PROBE_TTL_MS });
+      resolve(logo);
     };
     const src = `${LOGO_PATH}/${workspace}`;
     const probe = http.request(
@@ -306,7 +328,8 @@ const probeLogo = (otherHost, port, workspace) => {
             remember({ src, sizes: 'any', type, square: false });
             return;
           }
-          const dims = imageSize(Buffer.concat(chunks), type);
+          const bytes = Buffer.concat(chunks);
+          const dims = imageSize(bytes, type);
           if (!dims || !dims.width || !dims.height) {
             remember(null);
             return;
@@ -316,6 +339,8 @@ const probeLogo = (otherHost, port, workspace) => {
             sizes: `${dims.width}x${dims.height}`,
             type,
             square: dims.width === dims.height,
+            dims,
+            bytes,
           });
         });
       },
@@ -327,6 +352,107 @@ const probeLogo = (otherHost, port, workspace) => {
     probe.on('error', () => remember(null));
     probe.end();
   });
+};
+
+// Run ImageMagick over the logo bytes on stdin and resolve its PNG stdout.
+// Rejects on a non-zero exit, a spawn error, or the timeout.
+const magick = (args, input) =>
+  new Promise((resolve, reject) => {
+    const child = spawn('magick', args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const out = [];
+    const err = [];
+    const timer = setTimeout(() => child.kill('SIGKILL'), MAGICK_TIMEOUT_MS);
+    const settle = (fn, value) => {
+      clearTimeout(timer);
+      fn(value);
+    };
+    child.on('error', (e) => settle(reject, e));
+    child.stdout.on('data', (chunk) => out.push(chunk));
+    child.stderr.on('data', (chunk) => err.push(chunk));
+    child.on('close', (code) =>
+      code === 0
+        ? settle(resolve, Buffer.concat(out))
+        : settle(
+            reject,
+            new Error(
+              `magick exited ${code}: ${Buffer.concat(err).toString().trim()}`,
+            ),
+          ),
+    );
+    child.stdin.on('error', () => {});
+    child.stdin.end(input);
+  });
+
+// Scale the artwork to 80% about the centre with the logo's edge colours
+// replicated outward, then either leave it opaque (maskable) or cut it to an
+// anti-aliased circle with transparent corners (any).
+const buildPwaIcon = (logo, variant) => {
+  const { width: W, height: H } = logo.dims;
+  const args = [
+    MAGICK_INPUT[logo.type] || 'png:-',
+    '-alpha',
+    'off',
+    '-virtual-pixel',
+    'edge',
+    '-distort',
+    'SRT',
+    `${W / 2},${H / 2} 0.8 0`,
+    '-alpha',
+    'off',
+  ];
+  if (variant === 'circle') {
+    const N = 4 * Math.max(W, H);
+    const centre = N / 2 - 0.5;
+    const radius = N / 2 - 1;
+    args.push(
+      '(',
+      '-size',
+      `${N}x${N}`,
+      'xc:black',
+      '-fill',
+      'white',
+      '-draw',
+      `circle ${centre},${centre} ${centre},${centre - radius}`,
+      '-resize',
+      `${W}x${H}`,
+      ')',
+      '-alpha',
+      'off',
+      '-compose',
+      'CopyOpacity',
+      '-composite',
+    );
+  }
+  args.push('png:-');
+  return magick(args, logo.bytes);
+};
+
+// A generated icon, cached for a minute. A failed build is cached as null for
+// the same minute so a broken ImageMagick does not re-run on every request.
+const pwaIcon = (otherHost, port, workspace, logo, variant) => {
+  const key = `${otherHost}:${port}/${workspace}/${variant}`;
+  const cached = pwaIcons.get(key);
+  if (cached && cached.expiresAt > Date.now())
+    return Promise.resolve(cached.bytes);
+  const running = pwaIconJobs.get(key);
+  if (running) return running;
+  const job = buildPwaIcon(logo, variant)
+    .catch((e) => {
+      console.error(
+        chalk.red(`[pwa-icon] ${workspace}/${variant} -> ${e.message}`),
+      );
+      return null;
+    })
+    .then((bytes) => {
+      pwaIcons.set(key, {
+        bytes,
+        expiresAt: Date.now() + LOGO_PROBE_TTL_MS,
+      });
+      pwaIconJobs.delete(key);
+      return bytes;
+    });
+  pwaIconJobs.set(key, job);
+  return job;
 };
 
 const overrideManifest = async (manifest, override, otherHost, port) => {
@@ -344,7 +470,33 @@ const overrideManifest = async (manifest, override, otherHost, port) => {
       };
       const icons = Array.isArray(out.icons) ? out.icons : [];
       if (logo.square) {
-        out.icons = [logoIcon];
+        const canGenerate = Boolean(logo.bytes && logo.dims);
+        const generated = canGenerate
+          ? await Promise.all([
+              pwaIcon(otherHost, port, override.workspace, logo, 'circle'),
+              pwaIcon(otherHost, port, override.workspace, logo, 'maskable'),
+            ])
+          : [null, null];
+        if (generated[0] && generated[1]) {
+          const src = (variant) =>
+            `${PWA_ICON_PATH}/${override.workspace}/${variant}.png`;
+          out.icons = [
+            {
+              src: src('circle'),
+              sizes: logo.sizes,
+              purpose: 'any',
+              type: 'image/png',
+            },
+            {
+              src: src('maskable'),
+              sizes: logo.sizes,
+              purpose: 'maskable',
+              type: 'image/png',
+            },
+          ];
+        } else {
+          out.icons = [logoIcon];
+        }
       } else if (
         !icons.some((existing) => existing && existing.src === logo.src)
       ) {
@@ -353,6 +505,32 @@ const overrideManifest = async (manifest, override, otherHost, port) => {
     }
   }
   return out;
+};
+
+// Serve `/__pwa-icon/<workspace>/<circle|maskable>.png` for a configured host.
+// The icon is built (or read from cache) from the upstream logo; any failure
+// answers 404 so the manifest keeps the plain logo fallback.
+const servePwaIcon = async (req, res, port, otherHost, workspace, variant) => {
+  let bytes = null;
+  try {
+    const logo = await probeLogo(otherHost, port, workspace);
+    if (logo && logo.square && logo.bytes && logo.dims)
+      bytes = await pwaIcon(otherHost, port, workspace, logo, variant);
+  } catch {
+    bytes = null;
+  }
+  if (!bytes) {
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.end('Not found');
+    return;
+  }
+  res.writeHead(200, {
+    'Content-Type': 'image/png',
+    'Cache-Control': 'public, max-age=3600',
+    'Content-Length': bytes.length,
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(req.method === 'HEAD' ? undefined : bytes);
 };
 
 const serveManifest = (req, res, port, otherHost, override) => {
@@ -475,6 +653,11 @@ const server = https.createServer(options, (req, res) => {
     const override = manifestOverrides[getHost(req)];
     if ((req.method === 'GET' || req.method === 'HEAD') && override) {
       const route = getRoute(req);
+      const iconMatch = route.match(PWA_ICON_ROUTE);
+      if (iconMatch && override.workspace === iconMatch[1]) {
+        servePwaIcon(req, res, port, otherHost, iconMatch[1], iconMatch[2]);
+        return;
+      }
       if (route === '/manifest.webmanifest') {
         serveManifest(req, res, port, otherHost, override);
         return;
