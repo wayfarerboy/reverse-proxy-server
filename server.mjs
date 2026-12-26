@@ -53,7 +53,9 @@ const corsHeadersFor = (req) => {
 // return 502 to the client instead of dying.
 proxy.on('error', (err, req, res) => {
   const host = req.headers && req.headers.host;
-  console.error(chalk.red(`[proxy] ${host || '?'} ${req.url} -> ${err.message}`));
+  console.error(
+    chalk.red(`[proxy] ${host || '?'} ${req.url} -> ${err.message}`),
+  );
   if (res && typeof res.writeHead === 'function' && !res.headersSent) {
     res.writeHead(502, { 'Content-Type': 'text/plain' });
     res.end('Bad Gateway');
@@ -126,7 +128,9 @@ const authorized = (req) => {
 
 // A mapping is a bare port (local upstream) or { host, port } (remote).
 // Declared with `function` so it hoists above the startup log below.
-function isMapped(v) { return typeof v === 'number' || (v && typeof v.port === 'number'); }
+function isMapped(v) {
+  return typeof v === 'number' || (v && typeof v.port === 'number');
+}
 
 const getHost = (req) => req.headers.host.split(':')[0];
 const getRoute = (req) => req.url.split('?')[0];
@@ -150,7 +154,8 @@ const getHostname = (req) => {
 const getPort = (req) => {
   const hostName = getHostname(req);
   const mapped = config.domains[hostName];
-  if (mapped && typeof mapped === 'object') return [mapped.port, hostName, mapped.host];
+  if (mapped && typeof mapped === 'object')
+    return [mapped.port, hostName, mapped.host];
   return [mapped, hostName];
 };
 
@@ -162,10 +167,74 @@ const getPort = (req) => {
 // pass through untouched.
 const manifestOverrides = config.manifests || {};
 
-const overrideManifest = (manifest, override) => {
+// Per-host install icon: a manifest entry may name a Pi Roam `workspace`, whose
+// branding logo the Pi Roam branding plugin serves at
+// `/x/colab.branding/logo/<workspace>`. When that route answers 200, its page
+// icon is prepended to `icons` (Pi Roam's own 192/512 icons stay as fallback).
+// The route is probed with a HEAD and the answer is cached for a minute, so a
+// manifest fetch does not cost a Pi Roam request every time and a logo set
+// later shows within a minute. Any probe failure just leaves the icons alone.
+const LOGO_PATH = '/x/colab.branding/logo';
+const LOGO_PROBE_TTL_MS = 60_000;
+const logoProbes = new Map();
+
+const probeLogo = (otherHost, port, workspace) => {
+  const key = `${otherHost}:${port}/${workspace}`;
+  const cached = logoProbes.get(key);
+  if (cached && cached.expiresAt > Date.now())
+    return Promise.resolve(cached.icon);
+  return new Promise((resolve) => {
+    let settled = false;
+    const remember = (icon) => {
+      if (settled) return;
+      settled = true;
+      logoProbes.set(key, { icon, expiresAt: Date.now() + LOGO_PROBE_TTL_MS });
+      resolve(icon);
+    };
+    const probe = http.request(
+      {
+        host: otherHost,
+        port,
+        path: `${LOGO_PATH}/${workspace}`,
+        method: 'HEAD',
+      },
+      (up) => {
+        up.resume();
+        const type = up.headers['content-type'];
+        if (up.statusCode === 200 && type) {
+          remember({
+            src: `${LOGO_PATH}/${workspace}`,
+            sizes: 'any',
+            purpose: 'any',
+            type,
+          });
+        } else {
+          remember(null);
+        }
+      },
+    );
+    probe.setTimeout(2000, () => {
+      remember(null);
+      probe.destroy();
+    });
+    probe.on('error', () => remember(null));
+    probe.end();
+  });
+};
+
+const overrideManifest = async (manifest, override, otherHost, port) => {
   const out = { ...manifest };
   if (override.name) out.name = override.name;
   if (override.short_name) out.short_name = override.short_name;
+  if (override.workspace) {
+    const icon = await probeLogo(otherHost, port, override.workspace);
+    if (icon) {
+      const icons = Array.isArray(out.icons) ? out.icons : [];
+      if (!icons.some((existing) => existing && existing.src === icon.src)) {
+        out.icons = [icon, ...icons];
+      }
+    }
+  }
   return out;
 };
 
@@ -189,7 +258,7 @@ const serveManifest = (req, res, port, otherHost, override) => {
       up.on('data', (chunk) => {
         body += chunk;
       });
-      up.on('end', () => {
+      up.on('end', async () => {
         let manifest;
         try {
           manifest = JSON.parse(body);
@@ -198,11 +267,18 @@ const serveManifest = (req, res, port, otherHost, override) => {
           res.end(body);
           return;
         }
-        const json = JSON.stringify(
-          overrideManifest(manifest, override),
-          null,
-          '\t',
-        );
+        let rewritten;
+        try {
+          rewritten = await overrideManifest(
+            manifest,
+            override,
+            otherHost,
+            port,
+          );
+        } catch {
+          rewritten = manifest;
+        }
+        const json = JSON.stringify(rewritten, null, '\t');
         res.writeHead(200, {
           'Content-Type': 'application/manifest+json',
           'Cache-Control':
@@ -256,7 +332,9 @@ const server = https.createServer(options, (req, res) => {
 
 server.on('upgrade', (req, res) => {
   if (!authorized(req)) {
-    res.write('HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="webterm"\r\n\r\n');
+    res.write(
+      'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm="webterm"\r\n\r\n',
+    );
     res.destroy();
     return;
   }
