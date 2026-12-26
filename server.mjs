@@ -1,5 +1,6 @@
 import chalk from 'chalk';
 import { readFileSync } from 'fs';
+import http from 'http';
 import https from 'https';
 import httpProxy from 'http-proxy';
 import { createSecureContext } from 'tls';
@@ -153,6 +154,73 @@ const getPort = (req) => {
   return [mapped, hostName];
 };
 
+// Per-host PWA manifest labels. Browsers scope an installed web app to its
+// origin, so every Ask host installs its own app, but the base manifest calls
+// them all "Pi Roam". A host's `manifests` config entry overrides `name` and
+// `short_name` on the upstream manifest (the rest of the manifest, icons and
+// cache header included, still comes from Pi Roam). Hosts without an entry
+// pass through untouched.
+const manifestOverrides = config.manifests || {};
+
+const overrideManifest = (manifest, override) => {
+  const out = { ...manifest };
+  if (override.name) out.name = override.name;
+  if (override.short_name) out.short_name = override.short_name;
+  return out;
+};
+
+const serveManifest = (req, res, port, otherHost, override) => {
+  const upstream = http.request(
+    {
+      host: otherHost,
+      port,
+      path: req.url,
+      method: 'GET',
+      headers: { host: req.headers.host || 'localhost' },
+    },
+    (up) => {
+      if (up.statusCode !== 200) {
+        res.writeHead(up.statusCode || 502, up.headers);
+        up.pipe(res);
+        return;
+      }
+      let body = '';
+      up.setEncoding('utf8');
+      up.on('data', (chunk) => {
+        body += chunk;
+      });
+      up.on('end', () => {
+        let manifest;
+        try {
+          manifest = JSON.parse(body);
+        } catch {
+          res.writeHead(200, { 'Content-Type': 'application/manifest+json' });
+          res.end(body);
+          return;
+        }
+        const json = JSON.stringify(
+          overrideManifest(manifest, override),
+          null,
+          '\t',
+        );
+        res.writeHead(200, {
+          'Content-Type': 'application/manifest+json',
+          'Cache-Control':
+            up.headers['cache-control'] || 'public, max-age=86400',
+          'Content-Disposition': 'inline',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Length': Buffer.byteLength(json),
+        });
+        res.end(req.method === 'HEAD' ? undefined : json);
+      });
+    },
+  );
+  upstream.on('error', () => {
+    proxy.web(req, res, { target: { host: otherHost, port } });
+  });
+  upstream.end();
+};
+
 const server = https.createServer(options, (req, res) => {
   if (!authorized(req)) {
     res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="webterm"' });
@@ -168,6 +236,16 @@ const server = https.createServer(options, (req, res) => {
   }
   const [port, mapFrom, otherHost = '127.0.0.1'] = getPort(req);
   if (typeof port === 'number') {
+    if (
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      getRoute(req) === '/manifest.webmanifest'
+    ) {
+      const override = manifestOverrides[getHost(req)];
+      if (override) {
+        serveManifest(req, res, port, otherHost, override);
+        return;
+      }
+    }
     console.log('https', getHost(req), getRoute(req));
     proxy.web(req, res, { target: { host: otherHost, port } });
     return;

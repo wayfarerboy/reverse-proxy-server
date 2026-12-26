@@ -14,6 +14,22 @@ Install `certbot`:
 
 Copy `config.example.json` to `config.json` and adjust the configuration to your needs. You can add as many domains as you want. The `etcPath` value should be the path to the `etc` directory containing the `certbot` certificates.
 
+## Per-host manifest labels
+
+Installed web apps are scoped to their origin, so each host can give the
+browser a manifest with its own `name` and `short_name`. Add a `manifests`
+entry to `config.mjs` keyed by host name (no port; the rest of the manifest
+still comes from the upstream server):
+
+```js
+manifests: {
+  'ask.example.org': { name: 'Ask Example', short_name: 'Example' },
+},
+```
+
+Only `GET`/`HEAD /manifest.webmanifest` on a listed host is rewritten; other
+paths and hosts proxy as usual. Restart the server to pick up the change.
+
 ## Running the server
 
 Add the server to `pm2` for automatic restarts (in this instance, we name the pm2 process `reverse-proxy`):
