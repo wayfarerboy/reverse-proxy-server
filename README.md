@@ -37,8 +37,12 @@ that answers 200 its image type is declared as the first manifest icon
 (`sizes: "any"`, `purpose: "any"`), keeping Pi Roam's own icons as fallback.
 The probe is cached for a minute; a 404 or unreachable upstream leaves the
 icons untouched. Only `GET`/`HEAD /manifest.webmanifest` on a listed host is
-rewritten; other paths and hosts proxy as usual. Restart the server to pick up
-the change.
+rewritten, and the page HTML of a listed host has its
+`/manifest.webmanifest?v=N` link rewritten to the proxy's own
+`MANIFEST_LINK_VERSION` (in `server.mjs`, `4` today) so browsers fetch the
+override instead of the manifest they cached under Pi Roam's version; other
+paths and hosts proxy as usual. Bump `MANIFEST_LINK_VERSION` whenever a host's
+manifest override changes. Restart the server to pick up the change.
 
 ## Running the server
 

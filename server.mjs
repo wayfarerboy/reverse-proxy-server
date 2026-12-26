@@ -167,6 +167,20 @@ const getPort = (req) => {
 // pass through untouched.
 const manifestOverrides = config.manifests || {};
 
+// The manifest link version the proxy writes into a rewritten host's page head,
+// replacing Pi Roam's own `/manifest.webmanifest?v=3` (`INSTALLABLE_HEAD`). A
+// host with a `manifests` entry gets a manifest the proxy rewrote, so the
+// browser must be asked for a URL other than the one it cached under Pi Roam's
+// version. Bump this whenever a host's manifest override changes (`name`,
+// `short_name`, `workspace`).
+const MANIFEST_LINK_VERSION = '4';
+const MANIFEST_LINK = /\/manifest\.webmanifest\?v=\d+/g;
+const rewriteManifestLink = (html) =>
+  html.replace(
+    MANIFEST_LINK,
+    `/manifest.webmanifest?v=${MANIFEST_LINK_VERSION}`,
+  );
+
 // Per-host install icon: a manifest entry may name a Pi Roam `workspace`, whose
 // branding logo the Pi Roam branding plugin serves at
 // `/x/colab.branding/logo/<workspace>`. When that route answers 200, its page
@@ -297,6 +311,49 @@ const serveManifest = (req, res, port, otherHost, override) => {
   upstream.end();
 };
 
+const serveHtml = (req, res, port, otherHost) => {
+  const headers = { ...req.headers };
+  delete headers['accept-encoding'];
+  const upstream = http.request(
+    {
+      host: otherHost,
+      port,
+      path: req.url,
+      method: 'GET',
+      headers,
+    },
+    (up) => {
+      const type = up.headers['content-type'] || '';
+      if (
+        up.statusCode !== 200 ||
+        !type.includes('text/html') ||
+        up.headers['content-encoding']
+      ) {
+        res.writeHead(up.statusCode || 502, up.headers);
+        up.pipe(res);
+        return;
+      }
+      let body = '';
+      up.setEncoding('utf8');
+      up.on('data', (chunk) => {
+        body += chunk;
+      });
+      up.on('end', () => {
+        const html = rewriteManifestLink(body);
+        const out = { ...up.headers };
+        delete out['transfer-encoding'];
+        out['content-length'] = Buffer.byteLength(html);
+        res.writeHead(200, out);
+        res.end(req.method === 'HEAD' ? undefined : html);
+      });
+    },
+  );
+  upstream.on('error', () => {
+    proxy.web(req, res, { target: { host: otherHost, port } });
+  });
+  upstream.end();
+};
+
 const server = https.createServer(options, (req, res) => {
   if (!authorized(req)) {
     res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="webterm"' });
@@ -312,13 +369,15 @@ const server = https.createServer(options, (req, res) => {
   }
   const [port, mapFrom, otherHost = '127.0.0.1'] = getPort(req);
   if (typeof port === 'number') {
-    if (
-      (req.method === 'GET' || req.method === 'HEAD') &&
-      getRoute(req) === '/manifest.webmanifest'
-    ) {
-      const override = manifestOverrides[getHost(req)];
-      if (override) {
+    const override = manifestOverrides[getHost(req)];
+    if ((req.method === 'GET' || req.method === 'HEAD') && override) {
+      const route = getRoute(req);
+      if (route === '/manifest.webmanifest') {
         serveManifest(req, res, port, otherHost, override);
+        return;
+      }
+      if (route === '/' || (req.headers.accept || '').includes('text/html')) {
+        serveHtml(req, res, port, otherHost);
         return;
       }
     }
